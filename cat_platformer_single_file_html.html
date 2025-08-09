@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Cat Platformer</title>
+  <style>
+    html, body { height: 100%; margin: 0; background:#121417; color:#e8eaed; font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif }
+    .wrap { display:flex; align-items:center; justify-content:center; height:100%; }
+    canvas { background: linear-gradient(#87ceeb, #87ceeb 60%, #84a98c); border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,.35); touch-action:none }
+
+    /* HUD */
+    .hud { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 5; display:flex; gap:12px; align-items:center; background: rgba(0,0,0,.35); padding:8px 12px; border-radius: 999px; backdrop-filter: blur(6px) }
+    .hud .pill { background:#1f2937; padding:4px 10px; border-radius:999px; font-weight:600; }
+
+    /* Mobile controls */
+    .controls { position: fixed; inset: auto 0 14px 0; display:flex; justify-content:space-between; padding: 0 18px; z-index: 6; pointer-events: none; }
+    .btn { width:72px; height:72px; border-radius: 50%; background: rgba(255,255,255,.1); box-shadow: inset 0 0 0 2px rgba(255,255,255,.25); display:grid; place-items:center; pointer-events:auto; user-select:none; -webkit-user-select:none }
+    .btn:active { transform: scale(.96) }
+    .btn span { font-size:22px; font-weight:900; opacity:.9 }
+
+    @media (min-width: 900px) {
+      .controls { display:none }
+    }
+  </style>
+</head>
+<body>
+  <div class="hud" id="hud">
+    <div class="pill">🐾 <span id="coins">0</span> / <span id="coinsTotal">0</span></div>
+    <div class="pill">❤️ <span id="lives">3</span></div>
+    <div class="pill">Level <span id="level">1</span></div>
+    <button id="btnRestart" style="all:unset; background:#10b981; color:#081b13; padding:6px 12px; border-radius:8px; cursor:pointer; font-weight:700">Restart</button>
+  </div>
+  <div class="wrap">
+    <canvas id="game" width="960" height="540"></canvas>
+  </div>
+
+  <!-- On‑screen controls for mobile -->
+  <div class="controls">
+    <div style="display:flex; gap:12px">
+      <div class="btn" data-hold="left" aria-label="Left"><span>◀︎</span></div>
+      <div class="btn" data-hold="right" aria-label="Right"><span>▶︎</span></div>
+    </div>
+    <div class="btn" data-tap="jump" aria-label="Jump"><span>⤴︎</span></div>
+  </div>
+
+  <script>
+  // ————————————— Utility —————————————
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+
+  // ————————————— Game setup —————————————
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const hud = {
+    coins: document.getElementById('coins'),
+    coinsTotal: document.getElementById('coinsTotal'),
+    lives: document.getElementById('lives'),
+    level: document.getElementById('level'),
+    restart: document.getElementById('btnRestart'),
+  };
+
+  // Responsive scale while keeping aspect
+  function fitCanvas() {
+    const ratio = canvas.width / canvas.height;
+    const w = window.innerWidth * 0.98;
+    const h = window.innerHeight * 0.8;
+    let cw = w, ch = w / ratio;
+    if (ch > h) { ch = h; cw = h * ratio; }
+    canvas.style.width = cw + 'px';
+    canvas.style.height = ch + 'px';
+  }
+  window.addEventListener('resize', fitCanvas); fitCanvas();
+
+  // Input
+  const keys = { left:false, right:false, up:false };
+  window.addEventListener('keydown', e => {
+    if (['ArrowLeft','KeyA'].includes(e.code)) keys.left = true;
+    if (['ArrowRight','KeyD'].includes(e.code)) keys.right = true;
+    if (['ArrowUp','Space','KeyW'].includes(e.code)) keys.up = true;
+  });
+  window.addEventListener('keyup', e => {
+    if (['ArrowLeft','KeyA'].includes(e.code)) keys.left = false;
+    if (['ArrowRight','KeyD'].includes(e.code)) keys.right = false;
+    if (['ArrowUp','Space','KeyW'].includes(e.code)) keys.up = false;
+  });
+
+  // Touch controls
+  const holdButtons = document.querySelectorAll('[data-hold]');
+  holdButtons.forEach(b => {
+    let k = b.getAttribute('data-hold');
+    const on = () => keys[k] = true;
+    const off = () => keys[k] = false;
+    ['pointerdown','touchstart','mousedown'].forEach(ev=>b.addEventListener(ev, on));
+    ['pointerup','pointerleave','touchend','mouseup','touchcancel'].forEach(ev=>b.addEventListener(ev, off));
+  });
+  const jumpBtn = document.querySelector('[data-tap="jump"]');
+  ['pointerdown','touchstart','mousedown'].forEach(ev=>jumpBtn.addEventListener(ev, ()=>{ keys.up = true; setTimeout(()=>keys.up=false, 80); }));
+
+  hud.restart.addEventListener('click', ()=>startLevel(currentLevelIndex));
+
+  // Camera
+  const camera = { x:0, y:0 };
+
+  // Physics
+  const GRAV = 2000; // px/s^2
+  const MOVE_SPEED = 260; // px/s
+  const JUMP_V = 680; // initial jump velocity
+  const MAX_FALL = 900;
+
+  // Entities
+  function rect(x,y,w,h){ return {x,y,w,h}; }
+  function aabb(a,b){ return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y; }
+
+  const cat = {
+    x: 80, y: 0, w: 36, h: 32,
+    vx: 0, vy: 0,
+    onGround: false, facing: 1, animTime: 0,
+  };
+
+  function drawCat(c){
+    const {x,y,w,h} = c;
+    ctx.save();
+    ctx.translate(Math.floor(x), Math.floor(y));
+    // body
+    ctx.fillStyle = '#2dd4bf';
+    ctx.fillRect(0, 4, w, h-4);
+    // head
+    ctx.fillStyle = '#14b8a6';
+    ctx.fillRect(w*0.55, -6, w*0.45, h*0.6);
+    // ears
+    ctx.beginPath();
+    ctx.moveTo(w*0.65, -6); ctx.lineTo(w*0.75, -16); ctx.lineTo(w*0.85, -6); ctx.closePath(); ctx.fill();
+    // tail wiggle
+    const wag = Math.sin(c.animTime*10)*3;
+    ctx.fillRect(-8, 10+wag, 10, 6);
+    // eye
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(w*0.8, 2, 4, 4);
+    // feet (simple run animation)
+    ctx.fillStyle = '#0ea5e9';
+    const step = Math.sin(c.animTime*20);
+    ctx.fillRect(6, h-2 + (c.onGround? (step>0?0:1):1), 8, 2);
+    ctx.fillRect(20, h-2 + (c.onGround? (step<0?0:1):1), 8, 2);
+    ctx.restore();
+  }
+
+  // World & levels
+  const TILE = 48;
+  function makePlatform(x,y,w){ return {x,y,w:h=16, wpx:w, h:16}; }
+
+  function platform(x,y,w){ return { x, y, w, h: 16 }; }
+  function coin(x,y){ return { x, y, r: 10, taken:false }; }
+  function enemy(x,y,range){ return { x, y, w:36, h:28, vx:70, left:x-range, right:x+range, dir:1, alive:true }; }
+  function flag(x,y){ return { x, y, w: 26, h: 80 }; }
+
+  const levels = [
+    // Level 1
+    () => ({
+      width: 3200, height: canvas.height,
+      start: {x: 60, y: 200},
+      platforms: [
+        platform(0, 480, 400, 60),
+        platform(430, 480, 600, 60),
+        platform(1100, 480, 500, 60),
+        platform(1700, 480, 400, 60),
+        platform(2150, 420, 240, 20),
+        platform(2450, 360, 240, 20),
+        platform(2750, 300, 240, 20),
+        platform(3060, 480, 300, 60),
+        // floating
+        platform(680, 380, 160, 16),
+        platform(860, 320, 140, 16),
+        platform(1380, 380, 120, 16),
+        platform(1520, 320, 120, 16),
+      ],
+      coins: [
+        coin(500, 430), coin(540, 430), coin(580, 430),
+        coin(720, 330), coin(880, 270),
+        coin(1450, 270), coin(1520, 270),
+        coin(2220, 370), coin(2290, 370),
+        coin(2580, 310), coin(2640, 310), coin(2700, 310),
+      ],
+      enemies: [ enemy(900, 452, 80), enemy(1500, 452, 120), enemy(2200, 452, 160) ],
+      goal: flag(3150, 400)
+    }),
+    // Level 2 (harder, more vertical)
+    () => ({
+      width: 3400, height: canvas.height,
+      start: {x: 60, y: 140},
+      platforms: [
+        platform(0, 480, 360, 60),
+        platform(380, 420, 180, 20),
+        platform(620, 360, 180, 20),
+        platform(900, 300, 220, 20),
+        platform(1200, 240, 220, 20),
+        platform(1500, 300, 220, 20),
+        platform(1820, 360, 220, 20),
+        platform(2120, 420, 220, 20),
+        platform(2440, 480, 400, 60),
+        platform(2860, 420, 180, 20),
+        platform(3080, 360, 180, 20),
+      ],
+      coins: [
+        coin(420, 370), coin(660, 310), coin(940, 250),
+        coin(1240, 190), coin(1540, 250), coin(1860, 310),
+        coin(2160, 370), coin(2520, 430), coin(2900, 370), coin(3120, 310),
+      ],
+      enemies: [ enemy(640, 332, 100), enemy(1220, 212, 90), enemy(2460, 452, 200), enemy(3000, 332, 100) ],
+      goal: flag(3250, 400)
+    })
+  ];
+
+  let world, currentLevelIndex = 0, coinsCollected = 0, lives = 3, levelWon=false;
+
+  function startLevel(idx){
+    currentLevelIndex = idx;
+    coinsCollected = 0; levelWon=false;
+    world = levels[idx]();
+    cat.x = world.start.x; cat.y = world.start.y; cat.vx=0; cat.vy=0; cat.onGround=false; cat.animTime=0; cat.facing=1;
+    hud.coins.textContent = '0';
+    hud.coinsTotal.textContent = world.coins.length;
+    hud.level.textContent = (idx+1);
+    update(0, true); // immediate draw
+  }
+
+  // ————————————— Collisions —————————————
+  function resolveCollisions(entity, platforms){
+    // naive sweep separation
+    for (const p of platforms){
+      if (!aabb(entity, p)) continue;
+      const dx1 = (p.x + p.w) - entity.x; // push right
+      const dx2 = (entity.x + entity.w) - p.x; // push left
+      const dy1 = (p.y + p.h) - entity.y; // push down
+      const dy2 = (entity.y + entity.h) - p.y; // push up
+      const minX = Math.min(dx1, dx2);
+      const minY = Math.min(dy1, dy2);
+      if (minX < minY){
+        if (dx1 < dx2){ entity.x = p.x + p.w; entity.vx = Math.max(0, entity.vx); }
+        else { entity.x = p.x - entity.w; entity.vx = Math.min(0, entity.vx); }
+      } else {
+        if (dy1 < dy2){ // entity above platform
+          entity.y = p.y + p.h; entity.vy = Math.max(0, entity.vy); entity.onGround=false;
+        } else {
+          entity.y = p.y - entity.h; entity.vy = 0; entity.onGround = true;
+        }
+      }
+    }
+  }
+
+  // ————————————— Rendering —————————————
+  function drawBackground(){
+    // sky gradient already from CSS; add parallax hills & clouds
+    const cx = camera.x;
+    // clouds
+    ctx.fillStyle = 'rgba(255,255,255,0.8)';
+    for (let i=0; i<6; i++){
+      const x = (i*600 - (cx*0.3 % 600));
+      const y = 60 + (i%3)*30;
+      drawCloud(x, y); drawCloud(x+260, y+10);
+    }
+    // hills
+    ctx.fillStyle = '#6aa16e';
+    for (let i=0; i<8; i++){
+      const x = (i*480 - (cx*0.5 % 480));
+      ctx.beginPath();
+      ctx.ellipse(x, 500, 240, 80, 0, 0, Math.PI*2);
+      ctx.fill();
+    }
+  }
+  function drawCloud(x,y){
+    ctx.beginPath();
+    ctx.arc(x, y, 22, 0, Math.PI*2);
+    ctx.arc(x+20, y+8, 18, 0, Math.PI*2);
+    ctx.arc(x-20, y+8, 16, 0, Math.PI*2);
+    ctx.fill();
+  }
+
+  function drawPlatforms(){
+    for (const p of world.platforms){
+      const x = Math.floor(p.x - camera.x), y = Math.floor(p.y - camera.y);
+      ctx.fillStyle = '#3b3f46';
+      ctx.fillRect(x, y, p.w, p.h);
+      // top bevel
+      ctx.fillStyle = '#5a616b';
+      ctx.fillRect(x, y, p.w, 4);
+      // grass
+      ctx.fillStyle = '#3ddc84';
+      ctx.fillRect(x, y-6, p.w, 6);
+    }
+  }
+
+  function drawCoins(){
+    for (const c of world.coins){ if (c.taken) continue; const x = c.x - camera.x, y = c.y - camera.y; ctx.save(); ctx.translate(x, y); const t = performance.now()/1000; const bob = Math.sin(t*5)*2; ctx.fillStyle = '#facc15'; ctx.beginPath(); ctx.ellipse(0, bob, 8, 12, 0, 0, Math.PI*2); ctx.fill(); ctx.strokeStyle='#fde047'; ctx.lineWidth=2; ctx.stroke(); ctx.restore(); }
+  }
+
+  function drawEnemies(){
+    for (const e of world.enemies){ if (!e.alive) continue; const x = Math.floor(e.x - camera.x), y = Math.floor(e.y - camera.y); ctx.fillStyle = '#ef4444'; ctx.fillRect(x, y, e.w, e.h); // eyes
+      ctx.fillStyle = '#0f172a'; ctx.fillRect(x+8, y+6, 6, 6); ctx.fillRect(x+e.w-14, y+6, 6, 6); }
+  }
+
+  function drawFlag(){
+    const f = world.goal; const x = Math.floor(f.x - camera.x), y = Math.floor(f.y - camera.y);
+    ctx.fillStyle = '#6b7280'; ctx.fillRect(x, y - f.h + 6, 4, f.h);
+    // flag
+    const t = performance.now()/1000; const wave = Math.sin(t*4)*4;
+    ctx.fillStyle = '#22d3ee';
+    ctx.beginPath();
+    ctx.moveTo(x+4, y - f.h + 12);
+    ctx.lineTo(x+4 + 30, y - f.h + 12 + wave);
+    ctx.lineTo(x+4, y - f.h + 28);
+    ctx.closePath(); ctx.fill();
+  }
+
+  function drawUIWin(){
+    ctx.save(); ctx.fillStyle='rgba(0,0,0,.5)'; ctx.fillRect(0,0,canvas.width,canvas.height); ctx.fillStyle='#10b981'; ctx.font='bold 40px system-ui'; ctx.textAlign='center'; ctx.fillText('Level Complete!', canvas.width/2, canvas.height/2-10); ctx.fillStyle='#e5e7eb'; ctx.font='16px system-ui'; ctx.fillText('Press Enter to continue', canvas.width/2, canvas.height/2+26); ctx.restore();
+  }
+
+  // ————————————— Game loop —————————————
+  let last = 0;
+  function update(ts, forceDraw=false){
+    requestAnimationFrame(update);
+    if (!last) last = ts; const dt = clamp((ts - last)/1000, 0, 0.033); last = ts;
+
+    // physics & logic
+    if (!levelWon) tick(dt);
+
+    // camera follows
+    camera.x = clamp(cat.x - canvas.width/2 + cat.w/2, 0, world.width - canvas.width);
+    camera.y = 0; // no vertical camera for comfort
+
+    // render
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    drawBackground();
+    drawPlatforms();
+    drawCoins();
+    drawEnemies();
+    drawFlag();
+    drawCat(catAtScreen());
+    if (levelWon) drawUIWin();
+  }
+
+  function catAtScreen(){ return { ...cat, x: cat.x - camera.x, y: cat.y - camera.y }; }
+
+  function tick(dt){
+    // Move
+    const ax = (keys.left?-1:0) + (keys.right?1:0);
+    cat.vx = lerp(cat.vx, ax * MOVE_SPEED, 0.25);
+    cat.facing = (ax!==0? ax : cat.facing);
+
+    // Jump
+    if (keys.up && cat.onGround){ cat.vy = -JUMP_V; cat.onGround = false; }
+
+    // Gravity
+    cat.vy = clamp(cat.vy + GRAV * dt, -Infinity, MAX_FALL);
+
+    // Integrate
+    cat.x += cat.vx * dt; resolveCollisions(cat, world.platforms);
+    cat.y += cat.vy * dt; resolveCollisions(cat, world.platforms);
+
+    // Animate
+    cat.animTime += dt * (Math.abs(cat.vx) > 5 ? 1 : 0.3);
+
+    // Coins
+    for (const c of world.coins){ if (!c.taken){ const box = {x:c.x-10, y:c.y-10, w:20, h:20}; if (aabb(cat, box)){ c.taken = true; coinsCollected++; hud.coins.textContent = coinsCollected; } } }
+
+    // Enemies
+    for (const e of world.enemies){ if (!e.alive) continue; e.x += e.dir * e.vx * dt; if (e.x < e.left) { e.x = e.left; e.dir=1; } if (e.x + e.w > e.right) { e.x = e.right - e.w; e.dir=-1; }
+      if (aabb(cat, e)){
+        // stomp if falling and above
+        if (cat.vy > 200 && (cat.y + cat.h) - e.y < 18){ e.alive = false; cat.vy = -JUMP_V*0.7; }
+        else { // take damage
+          hurt();
+        }
+      }
+    }
+
+    // Goal
+    if (aabb(cat, world.goal)) {
+      levelWon = true;
+    }
+  }
+
+  function hurt(){
+    // brief knockback & lose life
+    if (invulnTimer>0) return;
+    lives--; hud.lives.textContent = lives;
+    cat.vy = -300; cat.vx = -cat.facing * 180; invulnTimer = 1.0;
+    if (lives <= 0){ // restart level
+      lives = 3; hud.lives.textContent = lives; startLevel(currentLevelIndex);
+    }
+  }
+  let invulnTimer = 0;
+
+  // invulnerability timer
+  setInterval(()=>{ if (invulnTimer>0) invulnTimer = Math.max(0, invulnTimer - 0.1); }, 100);
+
+  // Continue to next level
+  window.addEventListener('keydown', e=>{
+    if (e.code === 'Enter' && levelWon){
+      const next = (currentLevelIndex + 1) % levels.length;
+      startLevel(next);
+    }
+  });
+
+  // Start!
+  startLevel(0);
+  requestAnimationFrame(update);
+  </script>
+</body>
+</html>
